@@ -7,8 +7,8 @@ import static org.junit.jupiter.api.Assertions.*;
 class PortentTest {
 
 	@Test
-	void parsesRelaxedJsNotationWithComments() {
-		var obj = Portent.parse("""
+	void parsesRelaxedJsObjectWithComments() {
+		var obj = Portent.parseObj("""
 			{
 				// single-line comment
 				id: 42,
@@ -29,15 +29,35 @@ class PortentTest {
 		assertEquals("Ada Lovelace", obj.get("name"));
 		assertEquals(true, obj.get("active"));
 		assertNull(obj.get("deleted"));
-		assertEquals(List.of("math", "computing"), obj.get("tags"));
+		assertEquals(List.of("math", "computing"), obj.getList("tags", String.class));
+		assertInstanceOf(Portent.Arr.class, obj.get("tags"));
 		assertEquals(98.5, obj.get("meta.score"));
 		assertEquals(-10L, obj.get("meta.offset"));
 		assertEquals(150.0, obj.get("meta.sci"));
 	}
 
 	@Test
+	void parsesTopLevelArrayAndSupportsExhaustiveSwitch() {
+		record Item(int id, String label) {}
+
+		Portent parsed = Portent.parse("[{ id: 1, label: 'alpha' }, { id: 2, label: 'beta' }]");
+
+		int count = switch (parsed) {
+			case Portent.Obj _ -> fail("Expected array");
+			case Portent.Arr arr -> arr.asList(Item.class).size();
+		};
+		assertEquals(2, count);
+
+		var arr = Portent.parseArr("['a', 'b', 'a']");
+		assertEquals(3, arr.size());
+		assertEquals(Set.of("a", "b"), arr.asSet(String.class));
+	}
+
+	@Test
 	void rejectsInvalidRootOrMalformedInput() {
-		assertThrows(IllegalArgumentException.class, () -> Portent.parse("[1, 2, 3]"));
+		assertThrows(IllegalArgumentException.class, () -> Portent.parseObj("[1, 2, 3]"));
+		assertThrows(IllegalArgumentException.class, () -> Portent.parseArr("{ a: 1 }"));
+		assertThrows(IllegalArgumentException.class, () -> Portent.parse("42"));
 		assertThrows(IllegalArgumentException.class, () -> Portent.parse("{ unclosed: 1"));
 		assertThrows(IllegalArgumentException.class, () -> Portent.parse(""));
 		assertThrows(IllegalArgumentException.class, () -> Portent.parse("   "));
@@ -47,7 +67,7 @@ class PortentTest {
 
 	@Test
 	void projectsOntoOnDemandRecordsWithNestedTypesEnumsAndOptionals() {
-		var payload = Portent.parse("""
+		var payload = Portent.parseObj("""
 			{
 				id: 7,
 				name: 'Grace Hopper',
@@ -68,26 +88,34 @@ class PortentTest {
 		assertTrue(user.profile().active());
 		assertEquals(99.5, user.profile().score());
 		assertEquals(Optional.empty(), user.email());
+		assertEquals(Set.of(Role.ADMIN, Role.ARCHITECT), payload.getSet("roles", Role.class));
 	}
 
 	@Test
-	void handlesMissingFieldsPrimitiveDefaultsAndNestedPortent() {
-		var payload = Portent.parse("{ meta: { region: 'us-east' } }");
+	void handlesMissingFieldsPrimitiveDefaultsAndNestedPortentTypes() {
+		var payload = Portent.parseObj("{ meta: { region: 'us-east' }, items: [10, 20] }");
 
-		record Partial(int count, boolean flag, double ratio, String label, Portent meta) {}
+		record Envelope(int count, boolean flag, double ratio, String label, Portent.Obj meta, Portent.Arr items) {}
 
-		var view = payload.as(Partial.class);
+		var view = payload.as(Envelope.class);
 
 		assertEquals(0, view.count());
 		assertFalse(view.flag());
 		assertEquals(0.0, view.ratio());
 		assertNull(view.label());
 		assertEquals("us-east", view.meta().get("region"));
+		assertEquals(List.of(10, 20), view.items().asList(Integer.class));
+	}
+
+	@Test
+	void convertsObjectToTypedMap() {
+		var limits = Portent.parseObj("{ read: 100, write: 50 }").asMap(Integer.class);
+		assertEquals(Map.of("read", 100, "write", 50), limits);
 	}
 
 	@Test
 	void supportsDotPathWritesAndAutoCreatesIntermediateObjects() {
-		var obj = new Portent()
+		var obj = Portent.obj()
 			.set("server.host", "localhost")
 			.set("server.port", 8080)
 			.set("server.tls.enabled", true);
@@ -98,6 +126,19 @@ class PortentTest {
 
 		obj.remove("server");
 		assertNull(obj.get("server"));
+	}
+
+	@Test
+	void supportsArrayMutations() {
+		var arr = Portent.arr("first", "second")
+			.add("third")
+			.set(1, "updated")
+			.remove(0);
+
+		assertFalse(arr.isEmpty());
+		assertEquals(2, arr.size());
+		assertEquals("updated", arr.get(0));
+		assertEquals("third", arr.get(1));
 	}
 
 	@Test
@@ -117,25 +158,30 @@ class PortentTest {
 	void serializesCompactAndPrettyJsonWithEscaping() {
 		var obj = Portent.of(
 			"quote", "He said \"hi\"\nnow",
-			"nested", Portent.of("ok", true)
+			"nested", Portent.of("ok", true),
+			"nums", Portent.arr(1, 2)
 		);
 
 		assertEquals(
-			"{\"quote\":\"He said \\\"hi\\\"\\nnow\",\"nested\":{\"ok\":true}}",
+			"{\"quote\":\"He said \\\"hi\\\"\\nnow\",\"nested\":{\"ok\":true},\"nums\":[1,2]}",
 			obj.toJson()
 		);
 
 		String pretty = obj.toPrettyJson();
 		assertTrue(pretty.contains("\n"));
 
-		var reparsed = Portent.parse(pretty);
+		var reparsed = Portent.parseObj(pretty);
 		assertEquals("He said \"hi\"\nnow", reparsed.get("quote"));
 		assertEquals(true, reparsed.get("nested.ok"));
+		assertEquals(List.of(1, 2), reparsed.getList("nums", Integer.class));
 	}
 
 	@Test
-	void exposesUnderlyingJacksonObjectNode() {
-		var obj = Portent.parse("{ a: 1 }");
+	void exposesUnderlyingJacksonNodes() {
+		var obj = Portent.parseObj("{ a: 1 }");
+		var arr = Portent.parseArr("[10, 20]");
+
 		assertEquals(1, obj.node().get("a").intValue());
+		assertEquals(20, arr.node().get(1).intValue());
 	}
 }
